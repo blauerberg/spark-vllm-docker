@@ -1,0 +1,272 @@
+--- a/v1/core/kv_cache_utils.py
++++ b/v1/core/kv_cache_utils.py
+@@ -984,8 +984,22 @@
+         # tensors, and tail layers co-own the indexer slot tensors, so a block
+         # costs one MLA page per MLA slot plus one indexer page per indexer
+         # slot (the tail rides inside the indexer page via slot-sharing).
+-        _, _, mla_names, idx_names, mla_page, idx_page, _, _ = glm5
+-        return len(mla_names) * mla_page + len(idx_names) * idx_page
++        # DFLASH2-DRAFTER-GROUP: an exact-fit drafter (page == mla_page)
++        # slot-shares the MLA tensors and adds no bytes; a standalone drafter
++        # adds one page per drafter layer.
++        _, _, mla_names, idx_names, mla_page, idx_page, _, _, draft_group = glm5
++        per_block = len(mla_names) * mla_page + len(idx_names) * idx_page
++        if draft_group is not None:
++            draft_page = next(
++                iter(
++                    cast(
++                        UniformTypeKVCacheSpecs, draft_group.kv_cache_spec
++                    ).kv_cache_specs.values()
++                )
++            ).page_size_bytes
++            if draft_page != mla_page:
++                per_block += len(draft_group.layer_names) * draft_page
++        return per_block
+     if _use_packed_kv_cache_config(vllm_config, kv_cache_groups):
+         # buckets = {page_size: [[layer_names], [layer_names], ...]}
+         buckets = _bucket_layers_by_page_size(kv_cache_groups)
+@@ -1411,10 +1425,19 @@
+     tail_specs = {
+         k: v for k, v in kv_cache_spec.items() if isinstance(v, KpoolTailSpec)
+     }
++    # DFLASH2-DRAFTER-GROUP: a spec-decode drafter (DFlash2) adds plain
++    # SlidingWindowSpec layers on top of the GLM-5-Next hybrid. Partition them
++    # out (exact type: KpoolTailSpec subclasses SlidingWindowSpec) so they do
++    # not disqualify the model from this fast path; they are appended as one
++    # extra group below.
++    draft_specs = {
++        k: v for k, v in kv_cache_spec.items() if type(v) is SlidingWindowSpec
++    }
+     attn_specs = {
+         k: v
+         for k, v in kv_cache_spec.items()
+         if not isinstance(v, (MambaSpec, KpoolTailSpec))
++        and type(v) is not SlidingWindowSpec
+     }
+     if not mamba_specs or not all(
+         type(s) is MLAAttentionSpec for s in attn_specs.values()
+@@ -1475,10 +1498,63 @@
+     mamba_grouped_names: list[list[str]] = [[] for _ in range(num_groups)]
+     for k, name in enumerate(mamba_specs):
+         mamba_grouped_names[k % num_groups].append(name)
++
++    # Drafter group (DFLASH2-DRAFTER-GROUP): one extra group for the spec-
++    # decode drafter's SlidingWindowSpec layers, appended LAST so existing
++    # group ids stay stable. NEVER page_size_padded: a padded spec routes the
++    # runner into the strided-view reshape, which is invalid when the backend
++    # virtually splits the manager block into smaller kernel blocks (boot 8:
++    # FlashInfer picked kernel block 64 for a 2304-token manager block and
++    # the per-KERNEL-block page stride blew past the tensor). Both modes
++    # below use the ordinary contiguous reshape, valid under any split.
++    draft_group = None
++    if draft_specs:
++        any_draft = next(iter(draft_specs.values()))
++        assert all(spec == any_draft for spec in draft_specs.values()), (
++            "drafter SlidingWindowSpec layers must share one spec"
++        )
++        draft_bytes_per_token = any_draft.page_size_bytes // any_draft.block_size
++        mla_block = mla_specs[mla_names[0]].block_size
++        fit_block = (
++            mla_page // draft_bytes_per_token
++            if mla_page % draft_bytes_per_token == 0
++            else 0
++        )
++        if (
++            fit_block
++            # A 64-divisible manager block is divisible by every int kernel
++            # block size the SWA backends register (16/32/64), so
++            # select_common_block_size always finds a clean split.
++            and fit_block % 64 == 0
++            # Keep resolve_kv_cache_block_sizes' scheduler LCM at
++            # max(mla_block, fit_block) instead of exploding.
++            and (fit_block % mla_block == 0 or mla_block % fit_block == 0)
++            and len(draft_specs) <= len(mla_names)
++        ):
++            # EXACT FIT: the drafter's real page equals the MLA page, so
++            # drafter layer i co-owns MLA tensor i at disjoint block ids
++            # (like mamba) with a contiguous view: kernel block j of manager
++            # block b lands at b * mla_page + j * kernel_page, inside block
++            # b's own page. Per-block pool cost unchanged.
++            new_draft_specs: dict[str, KVCacheSpec] = {
++                name: replace(s, block_size=fit_block)
++                for name, s in draft_specs.items()
++            }
++        else:
++            # STANDALONE: the drafter's geometry cannot exactly fill the MLA
++            # page; keep its spec as-is and give its layers compact tensors
++            # of their own (emitted in get_kv_cache_config_from_groups and
++            # charged in the per-block cost).
++            new_draft_specs = dict(draft_specs)
++        draft_uniform = UniformTypeKVCacheSpecs.from_specs(new_draft_specs)
++        assert draft_uniform is not None
++        draft_group = KVCacheGroupSpec(list(new_draft_specs), draft_uniform)
++
+     return (
+         [KVCacheGroupSpec(list(attn_specs), uniform_spec)]
+         + ([tail_group] if tail_group is not None else [])
+         + create_kv_cache_group_specs(padded_specs, mamba_grouped_names)
++        + ([draft_group] if draft_group is not None else [])
+     )
+ 
+ 
+@@ -1494,6 +1570,7 @@
+         int,
+         list[str],
+         int,
++        KVCacheGroupSpec | None,
+     ]
+     | None
+ ):
+@@ -1503,7 +1580,7 @@
+ 
+     Returns:
+       - (attn_group, mamba_groups, mla_names, idx_names, mla_page, idx_page,
+-         tail_names, tail_page)
++         tail_names, tail_page, draft_group)
+       - None if the group config is invalid
+     """
+     uniform_groups = [
+@@ -1518,12 +1595,19 @@
+     # UniformTypeKVCacheSpecs; distinguish by the inner spec type.
+     attn_group: KVCacheGroupSpec | None = None
+     tail_group: KVCacheGroupSpec | None = None
++    draft_group: KVCacheGroupSpec | None = None
+     for g in uniform_groups:
+         group_inner = cast(UniformTypeKVCacheSpecs, g.kv_cache_spec).kv_cache_specs
+         if all(type(s) is MLAAttentionSpec for s in group_inner.values()):
+             attn_group = g
+         elif all(isinstance(s, KpoolTailSpec) for s in group_inner.values()):
+             tail_group = g
++        elif group_inner and all(
++            type(s) is SlidingWindowSpec for s in group_inner.values()
++        ):
++            # DFLASH2-DRAFTER-GROUP: the spec-decode drafter's SWA group
++            # (validated below once mla_page is known).
++            draft_group = g
+     if attn_group is None or not mamba_groups:
+         return None
+     if len(uniform_groups) + len(mamba_groups) != len(kv_cache_groups):
+@@ -1544,6 +1628,26 @@
+     mla_page = mla_pages.pop()
+     if any(g.kv_cache_spec.page_size_bytes != mla_page for g in mamba_groups):
+         return None
++    if draft_group is not None:
++        # DFLASH2-DRAFTER-GROUP: one uniform page across drafter layers and
++        # NEVER page_size_padded (a padded drafter view is invalid under
++        # kernel block splitting; see _get_kv_cache_groups_glm5_next).
++        # page == mla_page means exact-fit slot-sharing of the MLA tensors
++        # (needs one tensor per drafter layer); any other page means
++        # standalone drafter tensors.
++        draft_inner = cast(
++            UniformTypeKVCacheSpecs, draft_group.kv_cache_spec
++        ).kv_cache_specs
++        draft_pages = {s.page_size_bytes for s in draft_inner.values()}
++        if len(draft_pages) != 1:
++            return None
++        if any(s.page_size_padded is not None for s in draft_inner.values()):
++            return None
++        if (
++            draft_pages.pop() == mla_page
++            and len(draft_group.layer_names) > len(mla_names)
++        ):
++            return None
+     tail_names: list[str] = []
+     tail_page = 0
+     if tail_group is not None:
+@@ -1569,6 +1673,7 @@
+         idx_pages.pop(),
+         tail_names,
+         tail_page,
++        draft_group,
+     )
+ 
+ 
+@@ -1633,7 +1738,23 @@
+             idx_page,
+             tail_names,
+             _tail_page,
++            draft_group,
+         ) = glm5n
++        draft_names: list[str] = []
++        draft_page = 0
++        draft_shared = False
++        if draft_group is not None:
++            draft_names = list(draft_group.layer_names)
++            draft_page = next(
++                iter(
++                    cast(
++                        UniformTypeKVCacheSpecs, draft_group.kv_cache_spec
++                    ).kv_cache_specs.values()
++                )
++            ).page_size_bytes
++            # Exact fit: the drafter's real page equals the MLA page, so it
++            # rides the MLA tensors; otherwise it gets standalone tensors.
++            draft_shared = draft_page == mla_page
+         # The logical tail page (2048 B) is unused for sizing: the tail rides
+         # inside idx_page via slot-sharing. It is retained in the layout tuple
+         # only for downstream transfer-sizing (connectors).
+@@ -1642,13 +1763,20 @@
+                 "indexer/tail layer count mismatch: cannot pair for slot-sharing"
+             )
+         per_block = len(mla_names) * mla_page + len(idx_names) * idx_page
++        if draft_names and not draft_shared:
++            # DFLASH2-DRAFTER-GROUP (standalone): drafter tensors are part of
++            # every block's byte cost.
++            per_block += len(draft_names) * draft_page
+         num_blocks = available_memory // per_block
+         num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+         kv_cache_tensors = [
+             KVCacheTensor(
+                 size=mla_page * num_blocks,
+                 shared_by=[mla_name]
+-                + [g.layer_names[i] for g in mamba_groups if i < len(g.layer_names)],
++                + [g.layer_names[i] for g in mamba_groups if i < len(g.layer_names)]
++                # DFLASH2-DRAFTER-GROUP (exact fit): drafter layer i rides MLA
++                # tensor i (contiguous view, disjoint block ids), like mamba.
++                + ([draft_names[i]] if draft_shared and i < len(draft_names) else []),
+             )
+             for i, mla_name in enumerate(mla_names)
+         ] + [
+@@ -1663,6 +1791,11 @@
+                 ),
+             )
+             for i in range(len(idx_names))
++        ] + [
++            # DFLASH2-DRAFTER-GROUP (standalone): compact per-layer drafter
++            # tensors; contiguous reshape, safe under kernel block splitting.
++            KVCacheTensor(size=draft_page * num_blocks, shared_by=[name])
++            for name in ([] if draft_shared else draft_names)
+         ]
+     elif _use_packed_kv_cache_config(vllm_config, kv_cache_groups):
+         # DeepSeek V4 uses the packed layout by default. Other multi-group
+@@ -2211,6 +2344,7 @@
+             idx_page,
+             tail_names,
+             _tail_page,
++            draft_group,
+         ) = glm5n
+         uniform_spec = attn_group.kv_cache_spec
+         assert isinstance(uniform_spec, UniformTypeKVCacheSpecs)
+@@ -2224,7 +2358,21 @@
+             # Tail: 1 block/req (KpoolTailSpec.max_admission_blocks_per_request
+             # == 1), drawn from the shared pool.
+             blocks_needed += 1
+-        return blocks_needed * (len(mla_names) * mla_page + len(idx_names) * idx_page)
++        per_block = len(mla_names) * mla_page + len(idx_names) * idx_page
++        if draft_group is not None:
++            # DFLASH2-DRAFTER-GROUP: charge the drafter's window-bounded
++            # block-id demand; a standalone drafter also adds its pages to
++            # every block's byte cost (an exact-fit one rides the MLA
++            # tensors and adds none).
++            draft_uniform = draft_group.kv_cache_spec
++            assert isinstance(draft_uniform, UniformTypeKVCacheSpecs)
++            blocks_needed += draft_uniform.max_memory_usage_pages(vllm_config)
++            draft_page = next(
++                iter(draft_uniform.kv_cache_specs.values())
++            ).page_size_bytes
++            if draft_page != mla_page:
++                per_block += len(draft_group.layer_names) * draft_page
++        return blocks_needed * per_block
+ 
+     # General case: group_size pools, each shared by one layer per group
+     # Memory = group_size * page_size * blocks_for_max_len

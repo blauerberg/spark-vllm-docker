@@ -1,0 +1,115 @@
+--- a/models/glm5next/nvidia/model.py
++++ b/models/glm5next/nvidia/model.py
+@@ -60,9 +60,11 @@
+     Glm4vForConditionalGeneration,
+ )
+ from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
+     HasInnerState,
+     IsHybrid,
+     MixtureOfExperts,
++    SupportsEagle3,
+     SupportsPP,
+ )
+ from vllm.model_executor.models.utils import (
+@@ -575,7 +577,7 @@
+         )
+ 
+ 
+-class Glm5NextModel(nn.Module):
++class Glm5NextModel(nn.Module, EagleModelMixin):
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         super().__init__()
+ 
+@@ -703,10 +705,32 @@
+         if self.is_sequence_parallel:
+             hidden_states = sp_shard(hidden_states)
+ 
+-        for layer in self._active_layers:
++        # DFlash2 / EAGLE3 auxiliary hidden-state capture. Index semantics
++        # follow the upstream convention (see Qwen3MoeModel): aux index k
++        # is the hidden state *entering* layer k, i.e. the output of layer
++        # k-1; index start_layer is the embedding output.
++        aux_hidden_states: list[torch.Tensor] = []
++        if self.aux_hidden_state_layers:
++            if self.start_layer in self.aux_hidden_state_layers:
++                aux_hidden_states.append(
++                    self._materialize_aux(
++                        None, hidden_states, None, None, None, full_num_tokens
++                    )
++                )
++
++        for _layer_idx, layer in enumerate(
++            self._active_layers, start=self.start_layer
++        ):
+             hidden_states, residual, post, comb = layer(
+                 positions, hidden_states, residual, post, comb
+             )
++            if (_layer_idx + 1) in self.aux_hidden_state_layers:
++                aux_hidden_states.append(
++                    self._materialize_aux(
++                        layer, hidden_states, residual, post, comb,
++                        full_num_tokens,
++                    )
++                )
+ 
+         if not get_pp_group().is_last_rank:
+             # PP is gated off for GLM5Next (no make_empty_intermediate_tensors),
+@@ -722,8 +746,38 @@
+             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+ 
+         hidden_states = self.norm(hidden_states)
++        if aux_hidden_states:
++            return hidden_states, aux_hidden_states
+         return hidden_states
+ 
++    def _materialize_aux(
++        self,
++        layer,
++        hidden_states: torch.Tensor,
++        residual: torch.Tensor | None,
++        post: torch.Tensor | None,
++        comb: torch.Tensor | None,
++        full_num_tokens: int,
++    ) -> torch.Tensor:
++        """Return the exact materialized hidden state at a layer boundary.
++
++        mHC mid-stack layers defer their hc_post to the next layer's fused
++        pre; for capture we apply this layer's hc_post (a pure op) and
++        contract from the hyper-connection width back to hidden_size. On
++        every other path (embeddings, last mHC layer, non-mHC configs) the
++        returned hidden_states is already the full value — in the non-mHC
++        case it is already residual-summed, so it must NOT be re-added.
++        """
++        if post is not None:
++            value = hc_contract(
++                layer.hc_post(hidden_states, residual, post, comb), layer.n
++            )
++        else:
++            value = hidden_states
++        if self.is_sequence_parallel:
++            value = sp_all_gather(value)[:full_num_tokens]
++        return value
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         stacked_params_mapping = [
+             # (param_name, shard_name, shard_id)
+@@ -887,7 +941,8 @@
+ 
+ 
+ class Glm5NextForCausalLM(
+-    nn.Module, HasInnerState, SupportsPP, MixtureOfExperts, IsHybrid
++    nn.Module, HasInnerState, SupportsPP, MixtureOfExperts, IsHybrid,
++    SupportsEagle3,
+ ):
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         super().__init__()
+@@ -987,7 +1042,7 @@
+     dummy_inputs=Glm4vDummyInputsBuilder,
+ )
+ class Glm5NextForConditionalGeneration(
+-    Glm4vForConditionalGeneration, HasInnerState, IsHybrid
++    Glm4vForConditionalGeneration, HasInnerState, IsHybrid, SupportsEagle3
+ ):
+     # The text model (KDA + dense-MLA + MoE) is a hybrid mamba model. The
+     # multimodal wrapper must declare the same interfaces so vLLM treats it as
