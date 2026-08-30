@@ -1,0 +1,61 @@
+recipe_version: "1"
+name: LibertAIDAI/GLM-5.3-Flash-NVFP4
+description: EXPERIMENTAL recipe for LibertAIDAI/GLM-5.3-Flash-NVFP4
+
+# HuggingFace model to download (optional, for --download-model)
+model: LibertAIDAI/GLM-5.3-Flash-NVFP4
+
+mods:
+  - mods/install-instanttensor
+  - mods/fix-glm5next
+  - mods/nope-mla-sm90
+  - mods/fix-indexer-topk
+  - mods/fix-pdl-gate-sm12x
+  - mods/fix-indexer-kpool-clamp
+  - mods/dflash2-core
+  - mods/dflash2-glm5next
+  - mods/install-flashinfer-0618
+  - mods/nope-mla-sm90-fp8
+  - mods/dflash2-kvcache-glm5
+
+# Container image to use
+container: vllm-node-glm53
+
+# Default settings (can be overridden via CLI)
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 2
+  gpu_memory_utilization: 0.88
+  max_model_len: 262144
+  max_num_batched_tokens: 8192
+  max_num_seqs: 2
+  num_speculative_tokens: 5
+
+# Environment variables
+env:
+  FLASHINFER_DISABLE_VERSION_CHECK: "1"
+
+# The vLLM serve command template
+command: |
+  vllm serve LibertAIDAI/GLM-5.3-Flash-NVFP4 \
+    --served-model-name glm-5.3-flash \
+    --host {host} \
+    --port {port} \
+    --tensor-parallel-size {tensor_parallel} \
+    --kv-cache-dtype fp8_e4m3 \
+    --gpu-memory-utilization {gpu_memory_utilization} \
+    --max-model-len {max_model_len} \
+    --max-num-seqs {max_num_seqs} \
+    --max-num-batched-tokens {max_num_batched_tokens} \
+    --enable-chunked-prefill \
+    --enable-prefix-caching \
+    --reasoning-parser glm45 \
+    --tool-call-parser glm47 \
+    --enable-auto-tool-choice \
+    --override-generation-config '{{"temperature": 0.95, "top_p": 1.0}}' \
+    --default-chat-template-kwargs.reasoning_effort=high \
+    --load-format instanttensor \
+    --moe-backend marlin \
+    --block-size 2304 \
+    --speculative-config '{{"method":"dflash", "model":"incoai/GLM-5.3-Flash-DFlash2", "num_speculative_tokens": {num_speculative_tokens}, "kv_cache_dtype":"auto"}}'
