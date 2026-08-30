@@ -1,0 +1,53 @@
+--- a/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py
++++ b/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py
+@@ -104,7 +104,10 @@
+ 
+     @classmethod
+     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
+-        return capability.major == 9
++        # This backend was written for NoPE (qk_rope_head_dim == 0) from the
++        # start and makes no pe_dim=64 layout assumption, so it is also the
++        # correct sparse-MLA path on consumer Blackwell (SM12x / GB10).
++        return capability.major in (9, 12)
+ 
+     @classmethod
+     def supports_combination(
+@@ -119,11 +122,21 @@
+         use_mm_prefix: bool,
+         device_capability: DeviceCapability,
+     ) -> str | None:
+-        if not has_flashinfer_sm90_nope_mla():
++        from vllm.utils.torch_utils import is_quantized_kv_cache
++
++        # ckv_scale_arr (FlashInfer >= 0.6.18) is only exercised by the
++        # fp8-KV in-kernel dequant path; a bf16 KV cache works on older
++        # FlashInfer builds, so scope the version gate to quantized KV.
++        if (
++            kv_cache_dtype is not None
++            and is_quantized_kv_cache(kv_cache_dtype)
++            and not has_flashinfer_sm90_nope_mla()
++        ):
+             return (
+                 "FLASHINFER_MLA_SPARSE_SM90 requires FlashInfer with SM90 "
+                 "MLA support (ckv_scale_arr in "
+-                "BatchMLAPagedAttentionWrapper.run, FlashInfer >= 0.6.18)"
++                "BatchMLAPagedAttentionWrapper.run, FlashInfer >= 0.6.18) "
++                "when the KV cache is quantized"
+             )
+         if not use_sparse:
+             return "FLASHINFER_MLA_SPARSE_SM90 requires sparse MLA"
+@@ -199,7 +212,13 @@
+             kv_indices=self.kv_indices,
+             kv_len_arr=self.kv_len_arr,
+             use_cuda_graph=True,
+-            backend="fa3",
++            # FA3 kernels are Hopper-only in FlashInfer; SM12x (GB10) must
++            # take the FA2 path of BatchMLAPagedAttentionWrapper.
++            backend=(
++                "fa3"
++                if torch.cuda.get_device_capability(device)[0] == 9
++                else "fa2"
++            ),
+         )
+         self._arange_cpu = torch.arange(self.max_tokens + 1, dtype=torch.int32)
+         self._qo_cpu = torch.empty(self.max_tokens + 1, dtype=torch.int32)

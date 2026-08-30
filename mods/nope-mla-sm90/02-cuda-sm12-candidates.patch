@@ -1,0 +1,14 @@
+--- a/platforms/cuda.py
++++ b/platforms/cuda.py
+@@ -131,6 +131,11 @@
+         elif device_capability.major == 12:
+             return [
+                 AttentionBackendEnum.TRITON_MLA,
++                # NoPE MLA (qk_rope_head_dim == 0, e.g. GLM-5.3-Flash): the
++                # SM90 NoPE backend handles it by construction, while the
++                # SM120 backend's packed fp8_ds_mla layout hardcodes
++                # DeepSeek's pe_dim == 64 and asserts during warmup.
++                AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM90,
+                 AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM120,
+             ]
+         else:
