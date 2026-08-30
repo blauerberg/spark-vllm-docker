@@ -1,6 +1,12 @@
 #!/bin/bash
 set -euo pipefail
-
-patch -p1 -d /usr/local/lib/python3.12/dist-packages/vllm/ < glm5next.patch
-patch -p1 -d /usr/local/lib/python3.12/dist-packages/vllm/ < flashinfer_mla_sparse_sm120.patch
-
+VLLM_DIR="${VLLM_DIR:-/usr/local/lib/python3.12/dist-packages/vllm}"
+cd "$(dirname "$0")"
+for p in *.patch; do
+  echo "dry-run $p"
+  patch -p1 -d "$VLLM_DIR" --dry-run < "$p" || { echo "DRY-RUN FAILED: $p"; exit 1; }
+done
+for p in *.patch; do
+  echo "applying $p"
+  patch -p1 -d "$VLLM_DIR" < "$p"
+done

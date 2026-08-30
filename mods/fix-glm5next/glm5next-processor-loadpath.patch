@@ -1,0 +1,23 @@
+--- a/transformers_utils/processors/glm5next.py
++++ b/transformers_utils/processors/glm5next.py
+@@ -34,7 +34,7 @@
+     VideosKwargs,
+ )
+ from transformers.tokenization_utils_base import PreTokenizedInput, TextInput
+-from transformers.utils import TensorType, logging
++from transformers.utils import TensorType, cached_file, logging
+ from transformers.video_processing_utils import BaseVideoProcessor
+ from transformers.video_utils import (
+     VideoInput,
+@@ -822,7 +822,10 @@
+             **{k: v for k, v in ip_cfg.items() if k != "image_processor_type"}
+         )
+ 
+-        with open(os.path.join(model_path, "processor_config.json")) as f:
++        # model_path may be a repo id (weights in the HF cache), not a local
++        # directory; resolve through the cache instead of joining paths.
++        config_path = cached_file(model_path, "processor_config.json")
++        with open(config_path) as f:
+             vp_cfg = _cap_cfg(dict(json.load(f)["video_processor"]), is_video=True)
+         video_processor = Glm5NextVideoProcessor(
+             **{k: v for k, v in vp_cfg.items() if k != "video_processor_type"}

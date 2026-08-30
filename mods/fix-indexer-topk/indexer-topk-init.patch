@@ -1,0 +1,21 @@
+--- a/models/glm5next/nvidia/model.py
++++ b/models/glm5next/nvidia/model.py
+@@ -619,9 +619,15 @@
+             buffer_width = (
+                 (buffer_width + sparse_topk_block_n - 1) // sparse_topk_block_n
+             ) * sparse_topk_block_n
+-            topk_indices_buffer = torch.empty(
+-                vllm_config.scheduler_config.max_num_batched_tokens,
+-                buffer_width,
++            # Initialize to -1: uninitialized kpool top-k tail entries
++            # otherwise feed arbitrary token indices into the sparse-MLA
++            # gather (intermittent NaN observed on GB10 / sm_121).
++            topk_indices_buffer = torch.full(
++                (
++                    vllm_config.scheduler_config.max_num_batched_tokens,
++                    buffer_width,
++                ),
++                -1,
+                 dtype=torch.int32,
+                 device=self.device,
+             )
